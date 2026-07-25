@@ -12,7 +12,8 @@ import {
 
 import type { PortfolioDictionary } from "@/lib/portfolio";
 import {
-  buildFallbackMessages,
+  buildPersistedChatMessageBody,
+  ensurePersistedChatSession,
   extractSseData,
   extractSseFrames,
 } from "./chat-stream-utils";
@@ -394,7 +395,6 @@ export function useChatDemo(copy: ChatCopy) {
   }
 
   async function streamAssistantReply(
-    nextMessages: ChatMessage[],
     assistantMessageId: string,
     userMessage: ChatMessage,
   ) {
@@ -408,32 +408,40 @@ export function useChatDemo(copy: ChatCopy) {
 
     try {
       const currentSessionId = sessionIdRef.current;
+      const persistedSession = await ensurePersistedChatSession(
+        currentSessionId ? { id: currentSessionId, threadId: threadIdRef.current } : null,
+        async () => {
+          const payload = await createPortfolioChatSession(
+            truncateText(userMessage.text, 42),
+          );
+          const session = payload.session;
+          if (!session) {
+            throw new Error("Create chat session returned no session");
+          }
+          return {
+            id: session.id,
+            threadId: session.threadId,
+          };
+        },
+      );
+
+      if (!currentSessionId) {
+        sessionIdRef.current = persistedSession.id;
+        threadIdRef.current = persistedSession.threadId;
+        setSessionId(persistedSession.id);
+        setThreadId(persistedSession.threadId);
+      }
+
       const response = await fetch(apiUrl("/api/portfolio/assistant/chat/stream"), {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
         body: JSON.stringify(
-          currentSessionId
-            ? {
-                sessionId: currentSessionId,
-                runId,
-                message: {
-                  role: userMessage.role,
-                  content: userMessage.text,
-                },
-              }
-            : {
-                threadId: threadIdRef.current,
-                runId,
-                messages: nextMessages
-                  .filter((message) => message.text.trim() !== "")
-                  .map((message) => ({
-                    role: message.role,
-                    content: message.text,
-                  }))
-                  .slice(-10),
-              },
+          buildPersistedChatMessageBody(persistedSession.id, runId, {
+            role: userMessage.role,
+            content: userMessage.text,
+          }),
         ),
       });
 
@@ -490,13 +498,7 @@ export function useChatDemo(copy: ChatCopy) {
         }
       });
     } catch (_err) {
-      clearTimeout(timeoutId);
-      const fallbackText = await tryNonStreamFallback(nextMessages);
-      if (fallbackText?.trim()) {
-        updateAssistantMessage(assistantMessageId, () => fallbackText);
-      } else {
-        updateAssistantMessage(assistantMessageId, () => copy.streamError);
-      }
+      updateAssistantMessage(assistantMessageId, () => copy.streamError);
     } finally {
       clearTimeout(timeoutId);
       setIsWaiting(false);
@@ -526,7 +528,7 @@ export function useChatDemo(copy: ChatCopy) {
     replaceMessages([...nextMessages, assistantMessage]);
     setDraft("");
 
-    await streamAssistantReply(nextMessages, assistantMessage.id, userMessage);
+    await streamAssistantReply(assistantMessage.id, userMessage);
   }
 
   async function handleNewChat() {
@@ -750,38 +752,6 @@ async function deletePortfolioChatSession(sessionId: string) {
 
   if (!response.ok) {
     throw new Error(`Delete chat session failed (${response.status})`);
-  }
-}
-
-async function tryNonStreamFallback(nextMessages: ChatMessage[]): Promise<string | null> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 60_000);
-
-  try {
-    const messagesForApi = buildFallbackMessages(nextMessages);
-
-    const res = await fetch(apiUrl("/api/portfolio/assistant/chat"), {
-      method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/json" },
-      signal: controller.signal,
-      body: JSON.stringify({ messages: messagesForApi }),
-    });
-
-    if (!res.ok) return null;
-    const env = (await res.json()) as {
-      data?: {
-        message?: { content?: unknown };
-        content?: unknown;
-        text?: unknown;
-      };
-    };
-    const content = env?.data?.message?.content ?? env?.data?.content ?? env?.data?.text;
-    return typeof content === "string" ? content : null;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timeoutId);
   }
 }
 
