@@ -1,22 +1,51 @@
 import { describe, expect, test } from "bun:test";
 
 import {
-  buildFallbackMessages,
+  buildPersistedChatMessageBody,
+  ensurePersistedChatSession,
   extractSseData,
   extractSseFrames,
 } from "./chat-stream-utils";
 
 describe("chat stream utilities", () => {
-  test("does not duplicate the latest user message in fallback payloads", () => {
-    const messages = [
-      { role: "assistant" as const, text: "Hello" },
-      { role: "user" as const, text: "Tell me about your work" },
-    ];
+  test("creates a persisted session before the first chat message", async () => {
+    let createCalls = 0;
+    const session = await ensurePersistedChatSession(null, async () => {
+      createCalls += 1;
+      return { id: "session-1", threadId: "thread-1" };
+    });
 
-    expect(buildFallbackMessages(messages)).toEqual([
-      { role: "assistant", content: "Hello" },
-      { role: "user", content: "Tell me about your work" },
-    ]);
+    expect(createCalls).toBe(1);
+    expect(session).toEqual({ id: "session-1", threadId: "thread-1" });
+  });
+
+  test("reuses an existing persisted session", async () => {
+    let createCalls = 0;
+    const session = await ensurePersistedChatSession(
+      { id: "session-1", threadId: "thread-1" },
+      async () => {
+        createCalls += 1;
+        return { id: "session-2", threadId: "thread-2" };
+      },
+    );
+
+    expect(createCalls).toBe(0);
+    expect(session.id).toBe("session-1");
+  });
+
+  test("builds only the persisted streaming contract", () => {
+    const body = buildPersistedChatMessageBody("session-1", "run-1", {
+      role: "user",
+      content: "Tell me about your work",
+    });
+
+    expect(body).toEqual({
+      sessionId: "session-1",
+      runId: "run-1",
+      message: { role: "user", content: "Tell me about your work" },
+    });
+    expect("messages" in body).toBe(false);
+    expect("threadId" in body).toBe(false);
   });
 
   test("parses LF and CRLF SSE frame boundaries", () => {

@@ -1,21 +1,26 @@
-export type ChatApiMessage = {
+export type PersistedChatSessionRef = {
+  id: string;
+  threadId: string;
+};
+
+type PersistedChatMessage = {
   role: "assistant" | "user";
   content: string;
 };
 
-type MessageLike = {
-  role: "assistant" | "user";
-  text: string;
-};
+export function buildPersistedChatMessageBody(
+  sessionId: string,
+  runId: string,
+  message: PersistedChatMessage,
+) {
+  return { sessionId, runId, message };
+}
 
-export function buildFallbackMessages(
-  messages: MessageLike[],
-  limit = 12,
-): ChatApiMessage[] {
-  return messages
-    .filter((message) => message.text.trim() !== "")
-    .map((message) => ({ role: message.role, content: message.text }))
-    .slice(-limit);
+export async function ensurePersistedChatSession(
+  current: PersistedChatSessionRef | null,
+  createSession: () => Promise<PersistedChatSessionRef>,
+): Promise<PersistedChatSessionRef> {
+  return current ?? createSession();
 }
 
 export function extractSseFrames(buffer: string): {
