@@ -12,7 +12,6 @@ on:
       - "**/*.md"
       - ".agents/**"
       - ".githooks/**"
-      - ".github/workflows/ci.yml"
       - "skills-lock.json"
   workflow_dispatch:
 
@@ -216,11 +215,14 @@ jobs:
   # ==================================================================
   deploy-preflight:
     name: Preflight (window + rollback + infra)
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       window_ok: ${{ steps.window-check.outputs.window_ok }}
+      window_reason: ${{ steps.window-check.outputs.window_reason }}
       previous_image: ${{ steps.rollback-worthiness.outputs.previous_image }}
     steps:
       - name: Check deployment window
@@ -231,6 +233,7 @@ jobs:
           set -euo pipefail
           if [ "${FORCE_DEPLOY:-false}" = "true" ]; then
             echo "window_ok=true" >> "$GITHUB_OUTPUT"
+            echo "window_reason=override" >> "$GITHUB_OUTPUT"
             echo "🟢 Deployment window guard bypassed via FORCE_DEPLOY_WINDOW_OVERRIDE"
             exit 0
           fi
@@ -240,26 +243,47 @@ jobs:
           # Blocked: Fri >= 15:00 UTC → Sun 23:00 UTC, and Mon before 06:00 UTC
           if [ "$day_of_week" -eq 5 ] && { [ "$hour_utc" -gt 15 ] || { [ "$hour_utc" -eq 15 ] && [ "$minute_utc" -ge 0 ]; }; }; then
             echo "window_ok=false" >> "$GITHUB_OUTPUT"
-            echo "❌ Deployment window blocked: Friday after 15:00 UTC"
-            exit 1
+            echo "window_reason=Friday after 15:00 UTC" >> "$GITHUB_OUTPUT"
+            echo "🟡 Controlled NO-GO: deployment window is closed Friday after 15:00 UTC"
+            exit 0
           fi
           if [ "$day_of_week" -eq 6 ] || [ "$day_of_week" -eq 7 ]; then
             echo "window_ok=false" >> "$GITHUB_OUTPUT"
-            echo "❌ Deployment window blocked: weekend"
-            exit 1
+            echo "window_reason=weekend" >> "$GITHUB_OUTPUT"
+            echo "🟡 Controlled NO-GO: deployment window is closed on weekends"
+            exit 0
           fi
           if [ "$day_of_week" -eq 1 ] && { [ "$hour_utc" -lt 6 ]; }; then
             echo "window_ok=false" >> "$GITHUB_OUTPUT"
-            echo "❌ Deployment window blocked: Monday before 06:00 UTC"
-            exit 1
+            echo "window_reason=Monday before 06:00 UTC" >> "$GITHUB_OUTPUT"
+            echo "🟡 Controlled NO-GO: deployment window is closed Monday before 06:00 UTC"
+            exit 0
           fi
           echo "window_ok=true" >> "$GITHUB_OUTPUT"
+          echo "window_reason=open" >> "$GITHUB_OUTPUT"
           echo "🟢 Deployment window OK ($(date -u -Iseconds))"
 
+      - name: Record controlled deployment NO-GO
+        if: steps.window-check.outputs.window_ok != 'true'
+        run: |
+          {
+            echo "## 🟡 Controlled deployment NO-GO"
+            echo
+            echo "Production remains unchanged because the deployment window is closed."
+            echo
+            echo "| Item | Detail |"
+            echo "| --- | --- |"
+            echo "| Window | ${{ steps.window-check.outputs.window_reason }} |"
+            echo "| Commit | ${GITHUB_SHA:0:7} |"
+            echo "| Decision | Build/verification may continue; approval and deployment are skipped |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Checkout repository
+        if: steps.window-check.outputs.window_ok == 'true'
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: Verify rollback worthiness
+        if: steps.window-check.outputs.window_ok == 'true'
         id: rollback-worthiness
         env:
           IMAGE_REPO: ghcr.io/panyakorn04/portfolio-2026
@@ -284,6 +308,7 @@ jobs:
           fi
 
       - name: Verify registry connectivity
+        if: steps.window-check.outputs.window_ok == 'true'
         run: |
           set -euo pipefail
           # Check GHCR is reachable — /v2/ returns 401 without auth, which is fine
@@ -299,7 +324,10 @@ jobs:
   # ==================================================================
   deploy-approval:
     name: Approval gate
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main' &&
+      needs.deploy-preflight.outputs.window_ok == 'true'
     needs: [deploy-preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 4320  # 72h
@@ -324,7 +352,12 @@ jobs:
   # ==================================================================
   build-and-smoke:
     name: Build and smoke test
-    if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: >-
+      always() &&
+      (github.event_name == 'pull_request' ||
+       ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+        needs.deploy-preflight.result == 'success'))
+    needs: [deploy-preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -374,9 +407,9 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ${{ env.IMAGE_REPO }}:latest
             ${{ env.IMAGE_REPO }}:${{ env.IMAGE_TAG }}
             ${{ env.IMAGE_REPO }}:${{ steps.vars.outputs.SHORT_SHA }}
+            ${{ needs.deploy-preflight.outputs.window_ok == 'true' && format('{0}:latest', env.IMAGE_REPO) || '' }}
           build-args: |
             NEXT_PUBLIC_SITE_URL=${{ vars.NEXT_PUBLIC_SITE_URL }}
             NEXT_PUBLIC_API_URL=${{ vars.NEXT_PUBLIC_API_URL || '' }}
@@ -395,8 +428,10 @@ jobs:
   # ==================================================================
   deploy-to-vps:
     name: Deploy to VPS
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    needs: [deploy-approval, build-and-smoke]
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    needs: [deploy-preflight, deploy-approval, build-and-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
