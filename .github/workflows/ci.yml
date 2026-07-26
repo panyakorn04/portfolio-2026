@@ -228,7 +228,7 @@ jobs:
       - name: Check deployment window
         id: window-check
         env:
-          FORCE_DEPLOY: ${{ secrets.FORCE_DEPLOY_WINDOW_OVERRIDE }}
+          FORCE_DEPLOY: ${{ vars.FORCE_DEPLOY_WINDOW_OVERRIDE }}
         run: |
           set -euo pipefail
           if [ "${FORCE_DEPLOY:-false}" = "true" ]; then
