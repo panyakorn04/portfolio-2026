@@ -215,7 +215,9 @@ jobs:
   # ==================================================================
   deploy-preflight:
     name: Preflight (window + rollback + infra)
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -324,6 +326,7 @@ jobs:
     name: Approval gate
     if: >-
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main' &&
       needs.deploy-preflight.outputs.window_ok == 'true'
     needs: [deploy-preflight]
     runs-on: ubuntu-latest
@@ -349,7 +352,12 @@ jobs:
   # ==================================================================
   build-and-smoke:
     name: Build and smoke test
-    if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: >-
+      always() &&
+      (github.event_name == 'pull_request' ||
+       ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+        needs.deploy-preflight.result == 'success'))
+    needs: [deploy-preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -399,9 +407,9 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ${{ env.IMAGE_REPO }}:latest
             ${{ env.IMAGE_REPO }}:${{ env.IMAGE_TAG }}
             ${{ env.IMAGE_REPO }}:${{ steps.vars.outputs.SHORT_SHA }}
+            ${{ needs.deploy-preflight.outputs.window_ok == 'true' && format('{0}:latest', env.IMAGE_REPO) || '' }}
           build-args: |
             NEXT_PUBLIC_SITE_URL=${{ vars.NEXT_PUBLIC_SITE_URL }}
             NEXT_PUBLIC_API_URL=${{ vars.NEXT_PUBLIC_API_URL || '' }}
@@ -420,7 +428,9 @@ jobs:
   # ==================================================================
   deploy-to-vps:
     name: Deploy to VPS
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
     needs: [deploy-preflight, deploy-approval, build-and-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 30
